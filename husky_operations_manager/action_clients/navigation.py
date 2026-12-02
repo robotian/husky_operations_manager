@@ -4,6 +4,8 @@ Navigation Action Client using NavigateThroughPoses for robot navigation.
 This module provides a client interface for sending navigation goals to Nav2's
 NavigateThroughPoses action server and tracking navigation status.
 """
+import math
+
 from transforms3d import euler
 
 import action_msgs.srv
@@ -19,6 +21,34 @@ from status_interfaces.msg import Task, SubTask, WayPoint, RobotStatus
 
 from husky_operations_manager.enum import NavigationStatus
 from husky_operations_manager.dataclass import WPFStatus
+
+
+PULLBACK_MIN = 0.1  # m: a shorter pull-back isn't worth a staging point
+PULLBACK_CLEARANCE = 0.1  # m: the staging point stays this far ahead of the previous pose
+
+
+def pull_back_final_pose(poses: list[PoseStamped], distance: float, logger=None) -> float:
+    """Move the last pose `distance` back along its own heading (in place), but not past the pose before it
+    (it keeps PULLBACK_CLEARANCE ahead of it, measured along that heading). Returns the distance applied: 0 when
+    the last leg is too short for a staging point."""
+    if len(poses) < 2 or distance <= 0.0:
+        return 0.0
+    last, prev = poses[-1].pose, poses[-2].pose
+    q = last.orientation
+    theta = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    c, s = math.cos(theta), math.sin(theta)
+    room = (last.position.x - prev.position.x) * c + (last.position.y - prev.position.y) * s - PULLBACK_CLEARANCE
+    d = min(distance, room)
+    if d < PULLBACK_MIN:
+        if logger:
+            logger.info(f"Final leg too short for a staging point ({room + PULLBACK_CLEARANCE:.2f} m): full goal")
+        return 0.0
+    last.position.x -= d * c
+    last.position.y -= d * s
+    if logger:
+        logger.info(f"Staging point {d:.2f} m short of the final waypoint: "
+                    f"({last.position.x:.3f}, {last.position.y:.3f})")
+    return d
 
 
 class NavigationActionClient:
@@ -124,12 +154,14 @@ class NavigationActionClient:
             NavigationStatus.ACTIVE
         ]
 
-    def send_goal(self, task: Task) -> bool:
+    def send_goal(self, task: Task, final_pullback: float = 0.0) -> bool:
         """
         Send a navigation goal to the action server.
 
         Args:
             task: Task containing navigation waypoints
+            final_pullback: end this far (m) short of the final waypoint, back along its heading: the staging
+                point of a precise final approach (PreciseApproachClient). Never past the previous pose.
 
         Returns:
             True if goal was sent successfully, False otherwise
@@ -194,6 +226,8 @@ class NavigationActionClient:
             self.logger.error("Failed to generate goal poses")
             self.navigation_status = NavigationStatus.ERROR
             return False
+        if final_pullback > 0.0:
+            pull_back_final_pose(goal_poses, final_pullback, self.logger)
 
         self.logger.info(
             f"Sending navigation goal: {self.waypoints_list[0].node_id} → "

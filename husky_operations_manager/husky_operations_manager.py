@@ -16,6 +16,7 @@ from std_msgs.msg import Bool
 from husky_operations_manager.action_clients.docking import DockingActionClient
 from husky_operations_manager.action_clients.manipulator import ArmCommand, ManipulatorTaskActionClient
 from husky_operations_manager.action_clients.navigation import NavigationActionClient
+from husky_operations_manager.action_clients.precise_approach import PreciseApproachClient
 from husky_operations_manager.action_clients.reverse_drive_client import ReverseDriveClient
 from husky_operations_manager.action_clients.undocking import UndockingActionClient
 from husky_operations_manager.dataclass import DockInstanceConfig, DockPose, ReverseDriveConfig
@@ -85,6 +86,11 @@ class HuskyOperationsManager(Node):
 
         # All action clients depend on motion_config
         self.navigation = NavigationActionClient(self)
+        self.precise = PreciseApproachClient(self, self.precise_dock_type)
+        self._precise_node_id: int | None = None  # the stop's node while the precise approach runs
+        self.get_logger().info(
+            f'Precise final approach: {"on" if self.precise_enabled else "off"}'
+            + (f' ({self.precise_dock_type}, staging {self.precise_staging_distance} m)' if self.precise_enabled else ''))
         self.docking_action_client = DockingActionClient(self)
         self.undocking_action_client = UndockingActionClient(self)
         self.manipulator_client = ManipulatorTaskActionClient(self)
@@ -250,6 +256,20 @@ class HuskyOperationsManager(Node):
         self.declare_parameter('motion.angular_tolerance', 0.1)
         self.declare_parameter('motion.dock_backwards', False)
 
+        # Precise final approach to a harvest stop (action_clients/precise_approach.py): Nav2 drives to a staging
+        # point staging_distance short of the stop, then the docking server's precise-stop dock type drives the
+        # rest (Nav2 alone stopped 10-20 cm off on a skid-steer robot). The launch switches it on when the
+        # platform's docking_server has that dock type. A robot already close to the stop, in front of it and
+        # facing its way (direct_max_*) skips Nav2. A failed approach still counts if the robot ended within
+        # accept_distance of the stop (Nav2's own result was no better).
+        self.declare_parameter('precise_approach.enabled', False)
+        self.declare_parameter('precise_approach.dock_type', 'precise_stop')
+        self.declare_parameter('precise_approach.staging_distance', 0.4)
+        self.declare_parameter('precise_approach.direct_max_distance', 1.0)
+        self.declare_parameter('precise_approach.direct_max_lateral', 0.25)
+        self.declare_parameter('precise_approach.direct_max_heading', 0.5)
+        self.declare_parameter('precise_approach.accept_distance', 0.25)
+
     def _get_paramters(self):
         """Read all declared parameters into instance variables."""
         self.navigation_max_retries = self._p_int('navigation.max_retries')
@@ -281,6 +301,13 @@ class HuskyOperationsManager(Node):
         self.arm_move_group_wait = self._p_float('arm.move_group_wait')
         self.error_report_hold = self._p_float('error.report_hold')
         self.startup_check_dock = self._p_bool('startup.check_dock')
+        self.precise_enabled = self._p_bool('precise_approach.enabled')
+        self.precise_dock_type = self._p_str('precise_approach.dock_type')
+        self.precise_staging_distance = self._p_float('precise_approach.staging_distance')
+        self.precise_direct_max_distance = self._p_float('precise_approach.direct_max_distance')
+        self.precise_direct_max_lateral = self._p_float('precise_approach.direct_max_lateral')
+        self.precise_direct_max_heading = self._p_float('precise_approach.direct_max_heading')
+        self.precise_accept_distance = self._p_float('precise_approach.accept_distance')
 
         self.get_logger().debug(
             f'Parameters loaded | '
@@ -1038,6 +1065,8 @@ class HuskyOperationsManager(Node):
 
         if nav_status != NavigationStatus.IDLE:
             self._handle_navigation(robot_status)
+        elif self.precise.status != NavigationStatus.IDLE:
+            self._handle_precise_approach(robot_status)
         elif dock_status != RobotStatusEnum.IDLE:
             self._handle_docking(robot_status)
         elif undock_status != RobotStatusEnum.IDLE:
@@ -1211,7 +1240,7 @@ class HuskyOperationsManager(Node):
             self.navigation.reset()
             # Advance tracked node to the waypoint just reached
             self.current_node_id = wpf_status.target_node_id if wpf_status else self.current_node_id
-            self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+            self._arrived()
 
         elif nav_status in [NavigationStatus.ABORTED, NavigationStatus.ERROR]:
             self.get_logger().debug(
@@ -1252,7 +1281,7 @@ class HuskyOperationsManager(Node):
             self.navigation_retry_count = 0
             self.navigation.reset()
             self.current_node_id = wpf_status.target_node_id if wpf_status else self.current_node_id
-            self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+            self._arrived()
             return
 
         if self.navigation_retry_count < self.navigation_max_retries:
@@ -1300,7 +1329,7 @@ class HuskyOperationsManager(Node):
 
         self.navigation.reset()
 
-        if self.navigation.send_goal(self.current_task):
+        if self.navigation.send_goal(self.current_task, final_pullback=self._precise_pullback()):
             self._transition_status(RobotStatusEnum.MOVING)
         else:
             self.get_logger().error(
@@ -1308,6 +1337,100 @@ class HuskyOperationsManager(Node):
                 f'attempt={self.navigation_retry_count}/{self.navigation_max_retries}'
             )
             self._fail_current_task('nav', 'navigate_through_poses not available')
+
+    # -------------------------------------------------------------------------
+    # Precise final approach (harvest stops)
+    # -------------------------------------------------------------------------
+
+    def _precise_target(self) -> tuple[float, float, float, int] | None:
+        """The harvest stop (x, y, theta, node_id) the precise approach drives to: the final waypoint of a harvesting
+        task's move. None when the feature is off or the current move isn't one."""
+        if not self.precise_enabled or not self.current_task or self.current_task.task_type != Task.HARVESTING_TASK:
+            return None
+        sub = self.current_sub_task
+        if not isinstance(sub, SubTask) or sub.type != SubTask.MOVING or not isinstance(sub.data, list) or not sub.data:
+            return None
+        wp = sub.data[-1]
+        wp = WayPoint(**wp) if isinstance(wp, dict) else wp
+        return float(wp.x), float(wp.y), float(wp.theta), int(wp.node_id)
+
+    def _precise_pullback(self) -> float:
+        """How far short of the final waypoint Nav2 stops: the precise approach's staging distance, or 0."""
+        return self.precise_staging_distance if self._precise_target() is not None else 0.0
+
+    def _robot_pose_2d(self) -> tuple[float, float, float] | None:
+        if self.pose_status is None:
+            return None
+        p = self.pose_status.pose
+        return p.position.x, p.position.y, self._yaw_from_quaternion(p.orientation)
+
+    def _precise_direct_ok(self, target) -> bool:
+        """The stop is just ahead (within direct_max_distance along its heading, close to its line) and the robot
+        faces its way: the precise approach can start from here, no Nav2 leg first (a harvest step of 0.45 m would
+        otherwise mean a staging point a few cm ahead)."""
+        pose = self._robot_pose_2d()
+        if pose is None:
+            return False
+        tx, ty, tth, _ = target
+        dx, dy = tx - pose[0], ty - pose[1]
+        along = dx * math.cos(tth) + dy * math.sin(tth)
+        lateral = abs(-dx * math.sin(tth) + dy * math.cos(tth))
+        heading = abs(math.atan2(math.sin(pose[2] - tth), math.cos(pose[2] - tth)))
+        return (0.05 < along <= self.precise_direct_max_distance and lateral <= self.precise_direct_max_lateral
+                and heading <= self.precise_direct_max_heading)
+
+    def _start_precise_approach(self, target) -> bool:
+        self.precise.reset()
+        if not self.precise.send(target[0], target[1], target[2]):
+            return False
+        self._precise_node_id = target[3]
+        self._transition_status(RobotStatusEnum.MOVING)
+        return True
+
+    def _arrived(self):
+        """Nav2 finished the move: on a harvest move it ended at the staging point, so the precise approach drives
+        the rest; otherwise (or when its server isn't there) the destination is reached."""
+        target = self._precise_target()
+        if target is not None:
+            if self._start_precise_approach(target):
+                return
+            self.get_logger().warning('Precise approach not available: harvesting where Nav2 stopped')
+        self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+
+    def _handle_precise_approach(self, robot_status: RobotStatus):
+        """Monitor the precise approach. SUCCEEDED -> DESTINATION_REACHED. A failure still counts when the robot
+        ended within accept_distance of the stop (Nav2 alone was no closer), else the task fails ('nav')."""
+        robot_status.task = self.current_task.description if self.current_task else ''
+        robot_status.current_node_id = self.current_node_id
+        robot_status.target_node_id = self._precise_node_id if self._precise_node_id is not None else -1
+        status = self.precise.status
+        if status in (NavigationStatus.SENDING, NavigationStatus.ACCEPTED, NavigationStatus.ACTIVE):
+            self._transition_status(RobotStatusEnum.MOVING)
+            return
+        target = self.precise.target
+        pose = self._robot_pose_2d()
+        dist = (math.hypot(pose[0] - target[0], pose[1] - target[1])
+                if target is not None and pose is not None else float('inf'))
+        node_id, code = self._precise_node_id, self.precise.error_code
+        self.precise.reset()
+        self._precise_node_id = None
+        if status == NavigationStatus.SUCCEEDED:
+            self.get_logger().info(f'Precise approach done: {dist * 100:.1f} cm from the stop')
+            if node_id is not None:
+                self.current_node_id = node_id
+            self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+        elif status == NavigationStatus.CANCELED:
+            self.get_logger().info('Precise approach canceled')
+            self._transition_status(RobotStatusEnum.IDLE)
+        elif dist <= self.precise_accept_distance:
+            self.get_logger().warning(
+                f'Precise approach failed (error code {code}), but the robot is {dist * 100:.1f} cm from the stop: '
+                'harvesting here')
+            if node_id is not None:
+                self.current_node_id = node_id
+            self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+        else:
+            self._fail_current_task('nav', f'precise approach failed (error code {code}), {dist:.2f} m from the stop')
 
     def _handle_docking(self, robot_status: RobotStatus):
         """
@@ -1936,6 +2059,7 @@ class HuskyOperationsManager(Node):
     def _cancel_everything(self):
         """Cancel every goal in flight (navigation, docking, undocking, reverse drive, arm); never raises."""
         for name, cancel in (('navigation', self.navigation.cancel_goal),
+                             ('precise approach', self.precise.cancel),
                              ('docking', self.docking_action_client.cancel_goal),
                              ('undocking', self.undocking_action_client.cancel_goal),
                              ('arm', self.manipulator_client.cancel_goal)):
@@ -2026,8 +2150,14 @@ class HuskyOperationsManager(Node):
                     f'nav_status={self.navigation.get_navigation_status().name}'
                 )
                 return
+            target = self._precise_target()
+            if target is not None and self._precise_direct_ok(target):
+                self.get_logger().info('Harvest stop just ahead: precise approach without Nav2')
+                if self._start_precise_approach(target):
+                    return
+                self.get_logger().warning('Precise approach not available: navigating with Nav2 alone')
             self.get_logger().info(f'Starting navigation: {self.current_node_id} → {self.current_task.target_node_id}')
-            if self.navigation.send_goal(self.current_task):
+            if self.navigation.send_goal(self.current_task, final_pullback=self._precise_pullback()):
                 self._transition_status(RobotStatusEnum.MOVING)
             else:
                 self.get_logger().error(

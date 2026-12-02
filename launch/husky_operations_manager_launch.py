@@ -133,6 +133,14 @@ def _translate_docking_params(nav2_file: str) -> dict:
     take('motion.staging_x_offset', plugin, 'staging_x_offset', cast=float)
     take('motion.staging_yaw_offset', plugin, 'staging_yaw_offset', cast=float, default=0.0)
 
+    # Precise final approach to harvest stops: on when the docking server has the precise-stop dock type (a
+    # SimpleNonChargingDock without detection, config/<platform>/nav2.yaml); its staging offset is how far short of
+    # the stop Nav2 ends.
+    precise = ds.get('precise_stop') if isinstance(plugins, list) and 'precise_stop' in plugins else None
+    params['precise_approach.enabled'] = isinstance(precise, dict)
+    if isinstance(precise, dict) and 'staging_x_offset' in precise:
+        params['precise_approach.staging_distance'] = abs(float(precise['staging_x_offset']))
+
     # Top-level docking_server params
     take('motion.base_frame', ds, 'base_frame', cast=str)
     take('motion.dock_backwards', ds, 'dock_backwards', cast=bool)
