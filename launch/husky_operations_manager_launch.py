@@ -176,6 +176,8 @@ def _launch_setup(context, *args, **kwargs):
     if not dock_for_charging and docking_params.get('motion.dock_names'):
         dock_for_charging = docking_params['motion.dock_names'][0]
     extra = {'use_sim_time': LaunchConfiguration('use_sim_time').perform(context) == 'true'}
+    if LaunchConfiguration('skip_cut').perform(context) == 'true':
+        extra['harvest.skip_cut'] = True
     if dock_for_charging:
         extra['motion.dock_for_charging'] = dock_for_charging
     namespace = LaunchConfiguration('namespace').perform(context) or f'/{_robot_namespace()}'
@@ -222,6 +224,13 @@ def generate_launch_description():
         description='Dock a charging task undocks from when the task does not say (default: the first dock in '
                     'the Nav2 params file)')
 
+    skip_cut_arg = DeclareLaunchArgument(
+        'skip_cut',
+        default_value='false',
+        choices=['true', 'false'],
+        description='Harvest stops without the cut: the arm goes to READY and back, the plant counts as harvested '
+                    '(harvest.skip_cut)')
+
     config_file_arg = DeclareLaunchArgument(
         'config_file',
         default_value=config_file,
@@ -238,6 +247,7 @@ def generate_launch_description():
         namespace_arg,
         use_sim_time_arg,
         dock_for_charging_arg,
+        skip_cut_arg,
         config_file_arg,
         nav2_params_file_arg,
         OpaqueFunction(function=_launch_setup),

@@ -56,6 +56,11 @@
       send_retry_delay: 5.0   # seconds between them
       move_group_wait: 180.0  # seconds - arm goals wait this long for move_group's move_action server, then go out
 
+    # Harvest stops. skip_cut: the arm goes to READY and back to STOW but no cut is sent; the plant counts as
+    # harvested (a run without the cutter). Launch argument skip_cut:=true sets it.
+    harvest:
+      skip_cut: false
+
     # Failure report: RobotStatus.task = FAILED:<kind>:<task_id>:<detail> with status ERROR, held this long
     # (the fleet server polls at 1 Hz) before the node stows and returns to IDLE.
     error:

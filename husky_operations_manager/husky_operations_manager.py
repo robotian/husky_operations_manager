@@ -229,6 +229,9 @@ class HuskyOperationsManager(Node):
         # (cut_stem: several MoveIt plans and servo moves per patch -- minutes). A goal the server rejects (busy) or
         # can't take (server not up yet) is re-sent send_retries times, send_retry_delay apart.
         self.declare_parameter('arm.stow_timeout', 120.0)
+        # true: at a harvest stop the arm goes to READY and back to STOW but no cut is sent, and the plant counts as
+        # harvested (a run without the cutter: j100_0921's OpenCR not connected yet, 2026-12-03)
+        self.declare_parameter('harvest.skip_cut', False)
         self.declare_parameter('arm.ready_timeout', 120.0)
         self.declare_parameter('arm.harvest_timeout', 900.0)
         self.declare_parameter('arm.send_retries', 3)
@@ -295,6 +298,9 @@ class HuskyOperationsManager(Node):
         self.startup_undock_max_retries = self._p_int('startup.undock_max_retries')
         self.pose_tf_max_age = self._p_float('pose.tf_max_age')
         self.arm_stow_timeout = self._p_float('arm.stow_timeout')
+        self.harvest_skip_cut = self._p_bool('harvest.skip_cut')
+        if self.harvest_skip_cut:
+            self.get_logger().warning('harvest.skip_cut: harvest stops move the arm to READY and back, no cut')
         self.arm_ready_timeout = self._p_float('arm.ready_timeout')
         self.arm_harvest_timeout = self._p_float('arm.harvest_timeout')
         self.arm_send_retries = self._p_int('arm.send_retries')
@@ -2349,6 +2355,10 @@ class HuskyOperationsManager(Node):
                 self.get_logger().warning('Harvest goal send skipped — manipulator already active')
                 return
             if not self._arm_send_ready():
+                return
+            if self.harvest_skip_cut:
+                self.get_logger().warning('Cut skipped (harvest.skip_cut): the plant counts as harvested')
+                self._transition_status(RobotStatusEnum.DONE_HARVESTING)
                 return
             self.get_logger().info('Sending harvest goal to manipulator (START HARVEST = cut_stem)')
             if self.manipulator_client.send_harvesting_goal(self.current_sub_task):

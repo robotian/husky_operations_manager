@@ -8,7 +8,6 @@ from rclpy.duration import Duration
 from rclpy.impl.rcutils_logger import RcutilsLogger
 from rclpy.node import Node
 from rclpy.time import Time
-from tf_transformations import euler_from_quaternion, quaternion_from_euler
 
 from husky_operations_manager.dataclass import DockInstanceConfig, ReverseDriveConfig
 from husky_operations_manager.enum import ReverseDriveStatus
@@ -20,7 +19,8 @@ with warnings.catch_warnings():
     from angles import shortest_angular_distance
 
 def _yaw_from_quaternion(q: Quaternion) -> float:
-    _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+    # plain math, not tf_transformations: it imports transforms3d, which fails under NumPy 2 (navigation.py)
+    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
     return yaw
 
 
@@ -147,7 +147,7 @@ class ReverseDriveClient:
         staging_theta = dock.pose.theta + self.config.staging_yaw_offset
 
         # Converting euler angle to Quaternion
-        x, y, z, w = quaternion_from_euler(0.0, 0.0, staging_theta)
+        x, y, z, w = 0.0, 0.0, math.sin(staging_theta / 2.0), math.cos(staging_theta / 2.0)
         q = Quaternion()
         q.w, q.x, q.y, q.z = float(w), float(x), float(y), float(z)
 

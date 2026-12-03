@@ -6,8 +6,6 @@ NavigateThroughPoses action server and tracking navigation status.
 """
 import math
 
-from transforms3d import euler
-
 import action_msgs.srv
 from rclpy.impl.rcutils_logger import RcutilsLogger
 from rclpy.node import Node
@@ -25,19 +23,26 @@ from husky_operations_manager.dataclass import WPFStatus
 
 PULLBACK_MIN = 0.1  # m: a shorter pull-back isn't worth a staging point
 PULLBACK_CLEARANCE = 0.1  # m: the staging point stays this far ahead of the previous pose
+# m: the previous pose counts as on the approach line (the robot comes along it, e.g. plant to plant in a row) within
+# this of the line; further off (from the side, e.g. off the charger onto a row), the full pull-back applies
+PULLBACK_ON_LINE = 0.25
 
 
 def pull_back_final_pose(poses: list[PoseStamped], distance: float, logger=None) -> float:
-    """Move the last pose `distance` back along its own heading (in place), but not past the pose before it
-    (it keeps PULLBACK_CLEARANCE ahead of it, measured along that heading). Returns the distance applied: 0 when
-    the last leg is too short for a staging point."""
+    """Move the last pose `distance` back along its own heading (in place). When the pose before it lies on that
+    approach line (within PULLBACK_ON_LINE of it), not past it: it keeps PULLBACK_CLEARANCE ahead of it, measured
+    along the heading. From the side the full distance applies: measured along the heading, a leg from the side is
+    short or negative (j100_0921 off the charger onto row 1, 2026-12-03: "-0.06 m", so Nav2 drove to the stop
+    itself and turned there). Returns the distance applied: 0 when the last leg is too short for a staging point."""
     if len(poses) < 2 or distance <= 0.0:
         return 0.0
     last, prev = poses[-1].pose, poses[-2].pose
     q = last.orientation
     theta = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
     c, s = math.cos(theta), math.sin(theta)
-    room = (last.position.x - prev.position.x) * c + (last.position.y - prev.position.y) * s - PULLBACK_CLEARANCE
+    dx, dy = last.position.x - prev.position.x, last.position.y - prev.position.y
+    on_line = abs(-dx * s + dy * c) <= PULLBACK_ON_LINE
+    room = dx * c + dy * s - PULLBACK_CLEARANCE if on_line else distance
     d = min(distance, room)
     if d < PULLBACK_MIN:
         if logger:
@@ -448,9 +453,10 @@ class NavigationActionClient:
                 WayPoint(**waypoint) if isinstance(waypoint, dict) else waypoint
             )
 
-            # Convert theta to quaternion
-            w, x, y, z = euler.euler2quat(0.0, 0.0, current_wp.theta, 'sxyz')
-            # x, y, z, w = quaternion_from_euler(0.0, 0.0, current_wp.theta, 'sxyz')
+            # theta (yaw) to quaternion. Not transforms3d: Ubuntu's 0.4.1 fails to import under NumPy 2 (j100_0921
+            # has numpy 2.5 in ~/.local: np.maximum_sctype is gone), and a yaw needs no library.
+            x, y = 0.0, 0.0
+            z, w = math.sin(current_wp.theta / 2.0), math.cos(current_wp.theta / 2.0)
 
             pose = PoseStamped()
             pose.header.frame_id = "map"
@@ -480,7 +486,8 @@ class NavigationActionClient:
                 q = pose.pose.orientation
                 self.logger.info(
                     f"Start pose: ({pose.pose.position.x:.3f}, "
-                    f"{pose.pose.position.y:.3f}) theta: {euler.quat2euler([q.w, q.x, q.y, q.z])[2]:.3f}"
+                    f"{pose.pose.position.y:.3f}) theta: "
+                    f"{math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)):.3f}"
                 )
             else:
                 # Subsequent waypoints

@@ -37,6 +37,20 @@ def test_pull_back_stops_short_of_the_previous_pose():
     assert math.isclose(poses[-1].pose.position.x, 0.1)
 
 
+def test_full_pull_back_from_the_side():
+    # off the charger (north) onto a row heading east: along the heading the leg is -0.09 m, but the robot isn't on
+    # the approach line, so the staging point goes the full distance back
+    poses = [pose(0.022, 1.509, 90), pose(-0.069, -1.051, 0)]
+    assert math.isclose(pull_back_final_pose(poses, 0.4), 0.4)
+    assert math.isclose(poses[-1].pose.position.x, -0.469, abs_tol=1e-9)
+    assert math.isclose(poses[-1].pose.position.y, -1.051, abs_tol=1e-9)
+
+
+def test_on_the_line_from_ahead_no_staging_point():
+    poses = [pose(1.0, 0.05, 180), pose(0.5, 0.0, 0)]  # past the stop on its line: no room behind it
+    assert pull_back_final_pose(poses, 0.4) == 0.0
+
+
 def test_no_staging_point_on_a_too_short_leg():
     poses = [pose(0, 0, 0), pose(0.15, 0, 0)]
     assert pull_back_final_pose(poses, 0.4) == 0.0
