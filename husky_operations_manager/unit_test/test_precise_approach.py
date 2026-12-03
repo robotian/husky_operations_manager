@@ -121,24 +121,27 @@ def test_result_handling():
 
 # --- launch: on when the docking server has the dock type -------------------------------------------------------
 
-def translate(ds):
+def translate(ds, harvest=None):
     path = os.path.join(os.path.dirname(__file__), '..', '..', 'launch', 'husky_operations_manager_launch.py')
     spec = importlib.util.spec_from_file_location('hom_launch', path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    data = {'docking_server': {'ros__parameters': ds}}
+    if harvest is not None:
+        data['harvest_approach_server'] = {'ros__parameters': harvest}
     with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as f:
-        yaml.safe_dump({'docking_server': {'ros__parameters': ds}}, f)
+        yaml.safe_dump(data, f)
     try:
         return mod._translate_docking_params(f.name)
     finally:
         os.unlink(f.name)
 
 
-def test_launch_switches_it_on_with_the_dock_type():
+def test_launch_switches_it_on_with_the_harvest_approach_server():
     base = {'docks': ['c'], 'c': {'type': 'charging', 'frame': 'map', 'pose': [0, 0, 0]},
-            'charging': {'staging_x_offset': -0.8}}
-    on = translate({**base, 'dock_plugins': ['charging', 'precise_stop'], 'precise_stop': {'staging_x_offset': -0.4}})
+            'dock_plugins': ['charging'], 'charging': {'staging_x_offset': -0.8}}
+    on = translate(base, {'dock_plugins': ['precise_stop'], 'precise_stop': {'staging_x_offset': -0.4}})
     assert on['precise_approach.enabled'] and on['precise_approach.staging_distance'] == 0.4
-    assert on['motion.staging_x_offset'] == -0.8  # the charger's, from the first plugin
-    off = translate({**base, 'dock_plugins': ['charging']})
-    assert off['precise_approach.enabled'] is False
+    assert on['motion.staging_x_offset'] == -0.8  # the charger's, from docking_server
+    assert translate(base)['precise_approach.enabled'] is False
+    assert translate(base, {'dock_plugins': ['other']})['precise_approach.enabled'] is False

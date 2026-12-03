@@ -4,9 +4,13 @@ Precise final approach to a harvest stop: Nav2's docking server drives the last 
 NavigateThroughPoses stops 10-20 cm from a goal on a skid-steer robot (goal tolerance used up, ~5 cm of coasting,
 ~7 cm of drift in the final turn in place: j100_0921 in the mocap lab, 2026-12-02). The docking server's graceful
 controller instead drives straight at the pose from a short way back and stops within its dock plugin's
-docking_threshold. The dock is a "fake" one: the docking server's `precise_stop` dock type
-(opennav_docking::SimpleNonChargingDock without external detection) at the stop pose given in the goal, approached
-from where the robot is (navigate_to_staging_pose false). Measured the same way: 0.7-3.0 cm, heading 1-6 deg.
+docking_threshold. The dock is a "fake" one: the `precise_stop` dock type (opennav_docking::SimpleNonChargingDock
+without external detection) at the stop pose given in the goal, approached from where the robot is
+(navigate_to_staging_pose false). Measured the same way: 0.7-3.6 cm, heading 1-7 deg.
+
+The server is harvest_approach_server (mtu32_bringup config/<platform>/nav2.yaml), a docking server of its own whose
+action is renamed precise_dock_robot: its cmd_vel goes through the collision monitor and its controller checks for
+collisions up to the stop, unlike the charger's docking server (which must reach the charger).
 """
 import math
 
@@ -23,7 +27,7 @@ from husky_operations_manager.enum import NavigationStatus
 class PreciseApproachClient:
     """dock_robot goals of the precise-stop dock type at an explicit pose; status as NavigationStatus."""
 
-    def __init__(self, node: Node, dock_type: str = 'precise_stop'):
+    def __init__(self, node: Node, dock_type: str = 'precise_stop', action: str = 'precise_dock_robot'):
         self.node = node
         self.logger = RcutilsLogger(self.__class__.__name__)
         self.namespace = self.node.get_namespace().rstrip('/')
@@ -33,7 +37,8 @@ class PreciseApproachClient:
         self.target: tuple[float, float, float] | None = None  # (x, y, theta) in map
         self._goal_handle = None
         self._send_future = None
-        self.client = ActionClient(self.node, DockRobot, f'{self.namespace}/dock_robot')
+        self.action = action
+        self.client = ActionClient(self.node, DockRobot, f'{self.namespace}/{action}')
 
     def is_active(self) -> bool:
         return self.status in (NavigationStatus.SENDING, NavigationStatus.ACCEPTED, NavigationStatus.ACTIVE)
@@ -44,7 +49,7 @@ class PreciseApproachClient:
             self.logger.warning('Precise approach already running: not sending another')
             return False
         if not self.client.wait_for_server(timeout_sec=timeout_s):
-            self.logger.error('dock_robot action server not available for the precise approach')
+            self.logger.error(f'{self.action} action server not available for the precise approach')
             self.status = NavigationStatus.ERROR
             return False
         goal = DockRobot.Goal()

@@ -133,10 +133,12 @@ def _translate_docking_params(nav2_file: str) -> dict:
     take('motion.staging_x_offset', plugin, 'staging_x_offset', cast=float)
     take('motion.staging_yaw_offset', plugin, 'staging_yaw_offset', cast=float, default=0.0)
 
-    # Precise final approach to harvest stops: on when the docking server has the precise-stop dock type (a
-    # SimpleNonChargingDock without detection, config/<platform>/nav2.yaml); its staging offset is how far short of
-    # the stop Nav2 ends.
-    precise = ds.get('precise_stop') if isinstance(plugins, list) and 'precise_stop' in plugins else None
+    # Precise final approach to harvest stops: on when the Nav2 params have harvest_approach_server (a docking
+    # server of its own, config/<platform>/nav2.yaml) with the precise-stop dock type (a SimpleNonChargingDock
+    # without detection); that dock type's staging offset is how far short of the stop Nav2 ends.
+    ha = (data.get('harvest_approach_server') or {}).get('ros__parameters') or {}
+    ha_plugins = ha.get('dock_plugins') if isinstance(ha.get('dock_plugins'), list) else []
+    precise = ha.get('precise_stop') if 'precise_stop' in ha_plugins else None
     params['precise_approach.enabled'] = isinstance(precise, dict)
     if isinstance(precise, dict) and 'staging_x_offset' in precise:
         params['precise_approach.staging_distance'] = abs(float(precise['staging_x_offset']))

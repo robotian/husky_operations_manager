@@ -86,7 +86,7 @@ class HuskyOperationsManager(Node):
 
         # All action clients depend on motion_config
         self.navigation = NavigationActionClient(self)
-        self.precise = PreciseApproachClient(self, self.precise_dock_type)
+        self.precise = PreciseApproachClient(self, self.precise_dock_type, self._p_str('precise_approach.action'))
         self._precise_node_id: int | None = None  # the stop's node while the precise approach runs
         self.get_logger().info(
             f'Precise final approach: {"on" if self.precise_enabled else "off"}'
@@ -257,13 +257,14 @@ class HuskyOperationsManager(Node):
         self.declare_parameter('motion.dock_backwards', False)
 
         # Precise final approach to a harvest stop (action_clients/precise_approach.py): Nav2 drives to a staging
-        # point staging_distance short of the stop, then the docking server's precise-stop dock type drives the
-        # rest (Nav2 alone stopped 10-20 cm off on a skid-steer robot). The launch switches it on when the
-        # platform's docking_server has that dock type. A robot already close to the stop, in front of it and
+        # point staging_distance short of the stop, then harvest_approach_server (its action: precise_approach.action)
+        # drives the rest (Nav2 alone stopped 10-20 cm off on a skid-steer robot). The launch switches it on when the
+        # platform's Nav2 params have that server. A robot already close to the stop, in front of it and
         # facing its way (direct_max_*) skips Nav2. A failed approach still counts if the robot ended within
         # accept_distance of the stop (Nav2's own result was no better).
         self.declare_parameter('precise_approach.enabled', False)
         self.declare_parameter('precise_approach.dock_type', 'precise_stop')
+        self.declare_parameter('precise_approach.action', 'precise_dock_robot')
         self.declare_parameter('precise_approach.staging_distance', 0.4)
         self.declare_parameter('precise_approach.direct_max_distance', 1.0)
         self.declare_parameter('precise_approach.direct_max_lateral', 0.25)
