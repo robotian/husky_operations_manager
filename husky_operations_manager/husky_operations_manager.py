@@ -1418,11 +1418,12 @@ class HuskyOperationsManager(Node):
 
     def _precise_target(self) -> tuple[float, float, float, int] | None:
         """The harvest stop (x, y, theta, node_id) the precise approach drives to: the final waypoint of a harvesting
-        task's move. None when the feature is off or the current move isn't one."""
+        task's move. None when the feature is off or the current move isn't one. A dock task's line-up on its
+        staging pose (_dock_staging_target) is not one: its move only leaves the lane, often far from the dock, so
+        no Nav2 pullback, hand-over or stop checks for it; _arrived and the no-move path line it up when the staging
+        pose is just ahead."""
         if not self.precise_enabled or not self.current_task:
             return None
-        if self.current_task.task_type in (Task.CHARGING_TASK, Task.UNLOADING_TASK):
-            return self._dock_staging_target()
         if self.current_task.task_type != Task.HARVESTING_TASK:
             return None
         sub = self.current_sub_task
@@ -1504,6 +1505,18 @@ class HuskyOperationsManager(Node):
             if self._start_precise_approach(target):
                 return
             self.get_logger().warning('Precise approach not available: harvesting where Nav2 stopped')
+        staging = self._dock_staging_target() if self.precise_enabled else None
+        if staging is not None:
+            # A dock task's move ends where it leaves the lane: line up on the staging pose only when it is just
+            # ahead; from anywhere else the docking server drives there (navigate_to_staging_pose). From the lab
+            # row's east end, 1.85 m off with a 90 deg turn, the approach timed out 41 cm / 50 deg short (j100_0921,
+            # 2026-12-04).
+            if self._precise_direct_ok(staging):
+                self.get_logger().info("Dock staging pose just ahead: lining up on it (precise approach)")
+                if self._start_precise_approach(staging):
+                    return
+            else:
+                self.get_logger().info('Dock staging pose not just ahead: the docking server drives to it')
         self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
 
     def _handle_precise_approach(self, robot_status: RobotStatus):

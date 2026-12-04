@@ -40,9 +40,33 @@ def test_staging_pose_from_the_dock():
     assert th == pytest.approx(1.5769) and node_id == 8
 
 
-def test_precise_target_of_a_dock_task_is_its_staging_pose():
+def test_dock_task_move_has_no_precise_target():
+    # leaving the lane is no harvest move: no pullback, hand-over or stop checks (_arrived lines up when just ahead)
+    assert node()._precise_target() is None
+
+
+def arrived(pose):
     n = node()
-    assert n._precise_target()[:2] == pytest.approx(n._dock_staging_target()[:2])
+    n.precise_direct_max_distance, n.precise_direct_max_lateral, n.precise_direct_max_heading = 1.0, 0.25, 0.5
+    n._robot_pose_2d = lambda: pose
+    n._start_precise_approach = MagicMock(return_value=True)
+    n._transition_status = MagicMock()
+    n._arrived()
+    return n
+
+
+def test_staging_pose_far_off_is_left_to_the_docking_server():
+    # j100_0921, 2026-12-04: the lane's east end, 1.85 m from its staging pose with a 90 deg turn (scaled to this dock)
+    n = arrived((0.956 + 0.87, -0.841 + 0.78, -0.001))
+    assert not n._start_precise_approach.called
+    n._transition_status.assert_called_once_with(RobotStatusEnum.DESTINATION_REACHED)
+
+
+def test_staging_pose_just_ahead_is_lined_up():
+    n = arrived((0.91, -0.6, 1.57))  # 0.54 m short of (0.913, -0.059), facing it
+    assert n._start_precise_approach.called
+    assert n._start_precise_approach.call_args[0][0][:2] == pytest.approx((0.913, -0.0594), abs=1e-3)
+    assert not n._transition_status.called
 
 
 def test_off_by_default():
