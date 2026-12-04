@@ -61,3 +61,34 @@ def test_next_task_undocks_first():
     assert n.parked_dock is None
     assert n._startup_undock_attempts == 0 and not n._startup_undock_failed
     assert n.statuses == [RobotStatusEnum.IDLE]
+
+
+# --- on a dock without having docked there itself (a manual dock_robot goal): found by the pose -----------------
+
+def posed(x, y, deg):
+    from types import SimpleNamespace
+    import math as m
+    n = object.__new__(HuskyOperationsManager)
+    n.get_logger = MagicMock()
+    dock = SimpleNamespace(pose=SimpleNamespace(x=0.9036, y=1.4406, theta=1.5769), frame='map', type='wiferion_charging_dock')
+    n.motion_config = SimpleNamespace(staging_x_offset=-1.5, staging_yaw_offset=0.0, dock_configs={'wiferion_charger': dock})
+    n.startup_dock_x_tol, n.startup_dock_lat_tol, n.startup_dock_yaw_tol = 0.3, 0.3, 0.5
+    q = SimpleNamespace(x=0.0, y=0.0, z=m.sin(m.radians(deg) / 2), w=m.cos(m.radians(deg) / 2))
+    n.pose_status = SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=x, y=y), orientation=q))
+    return n
+
+
+def test_on_the_pad_is_on_the_dock():
+    assert posed(0.895, 1.434, 90.4)._on_a_dock() == 'wiferion_charger'  # after the manual docking, 2026-12-03
+
+
+def test_at_the_staging_point_is_not():
+    assert posed(0.913, -0.059, 90.3)._on_a_dock() is None
+
+
+def test_at_a_plant_stop_is_not():
+    assert posed(0.135, -0.673, -0.6)._on_a_dock() is None
+
+
+def test_turned_round_on_the_pad_is_not():
+    assert posed(0.895, 1.434, -90.0)._on_a_dock() is None

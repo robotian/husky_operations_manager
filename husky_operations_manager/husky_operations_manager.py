@@ -273,7 +273,11 @@ class HuskyOperationsManager(Node):
         self.declare_parameter('precise_approach.direct_max_distance', 1.0)
         self.declare_parameter('precise_approach.direct_max_lateral', 0.25)
         self.declare_parameter('precise_approach.direct_max_heading', 0.5)
-        self.declare_parameter('precise_approach.accept_distance', 0.25)
+        # The harvest stop's tolerance (2026-12-03, after a failed approach 20 cm off and 30 deg turned was accepted at
+        # the old 0.25 m and the cut started there): the robot harvests only within accept_distance (m) and
+        # accept_heading (rad) of the stop, after the precise approach or without moving when already there.
+        self.declare_parameter('precise_approach.accept_distance', 0.10)
+        self.declare_parameter('precise_approach.accept_heading', math.radians(6.0))
         # Line up on a dock's staging pose with the precise approach before docking (charging / unloading tasks): on
         # when the docking server only skips its own staging move within a tight dock_prestaging_tolerance (the
         # launch file sets it). For a dock beside the robot (a300_00036's Wiferion pad on its right side) the last
@@ -322,6 +326,7 @@ class HuskyOperationsManager(Node):
         self.precise_direct_max_lateral = self._p_float('precise_approach.direct_max_lateral')
         self.precise_direct_max_heading = self._p_float('precise_approach.direct_max_heading')
         self.precise_accept_distance = self._p_float('precise_approach.accept_distance')
+        self.precise_accept_heading = self._p_float('precise_approach.accept_heading')
         self.precise_dock_staging = self._p_bool('precise_approach.dock_staging')
 
         self.get_logger().debug(
@@ -575,8 +580,14 @@ class HuskyOperationsManager(Node):
             f'last_subtask_type={self.last_handled_subtask_type}'
         )
 
-        if is_new_task and msg.task_id != self.last_handled_task_id and self.parked_dock is not None:
-            self._park_undock_before_task(msg.task_id)
+        if is_new_task and msg.task_id != self.last_handled_task_id and self.is_initialized \
+                and self.startup_undock_complete:
+            if self.parked_dock is None:
+                # on a dock without having docked there itself (a manual dock_robot goal, a cancelled charge): the
+                # harvest task after a manual docking sent Nav2 straight off the pad, 3 failures twice (lab, 2026-12-03)
+                self.parked_dock = self._on_a_dock()
+            if self.parked_dock is not None:
+                self._park_undock_before_task(msg.task_id)
 
         if is_new_task and msg.task_id != self.last_handled_task_id:
             # A charging task (the server's low-battery decision) arriving mid-move: cancel the navigation; its
@@ -805,6 +816,41 @@ class HuskyOperationsManager(Node):
         local_yaw = math.atan2(math.sin(ryaw - dth), math.cos(ryaw - dth))
         return local_x, local_y, local_yaw
 
+    def _dock_corridor(self) -> tuple[str | None, float]:
+        """The dock whose staging corridor the robot is in (check_initial_position's test) and its local x (0 at the
+        contact pose, staging_x_offset at the staging pose), or (None, 0.0)."""
+        if self.pose_status is None:
+            return None, 0.0
+        p = self.pose_status.pose
+        rx, ry, ryaw = p.position.x, p.position.y, self._yaw_from_quaternion(p.orientation)
+        staging_x = self.motion_config.staging_x_offset
+        docked_name: str | None = None
+        docked_lx = 0.0
+        for name, dock in self.motion_config.dock_configs.items():
+            lx, ly, lyaw = self._project_into_dock_frame(rx, ry, ryaw, dock)
+            lo = min(staging_x - self.startup_dock_x_tol, self.startup_dock_x_tol)
+            hi = max(staging_x - self.startup_dock_x_tol, self.startup_dock_x_tol)
+            in_corridor = (
+                lo <= lx <= hi
+                and abs(ly) <= self.startup_dock_lat_tol
+                and abs(lyaw) <= self.startup_dock_yaw_tol
+            )
+            self.get_logger().debug(
+                f"Dock '{name}' | local=({lx:.3f}, {ly:.3f}, {math.degrees(lyaw):.1f}deg) | "
+                f'in_corridor={in_corridor}'
+            )
+            if in_corridor and (docked_name is None or abs(lx) < abs(docked_lx)):
+                docked_name = name
+                docked_lx = lx
+        return docked_name, docked_lx
+
+    def _on_a_dock(self) -> str | None:
+        """The dock the robot stands on by its pose, however it got there (its own charge, a manual dock_robot goal, a
+        cancelled charge, a restart): in that dock's staging corridor and nearer the contact pose than half the
+        staging distance (a robot waiting at the staging pose is not on the dock)."""
+        name, lx = self._dock_corridor()
+        return name if name is not None and lx > self.motion_config.staging_x_offset / 2.0 else None
+
     def check_initial_position(self):
         """
         Determine whether the robot starts at a docking station.
@@ -836,26 +882,7 @@ class HuskyOperationsManager(Node):
         p = self.pose_status.pose
         rx, ry = p.position.x, p.position.y
         ryaw = self._yaw_from_quaternion(p.orientation)
-        staging_x = self.motion_config.staging_x_offset
-
-        docked_name: str | None = None
-        docked_lx = 0.0
-        for name, dock in self.motion_config.dock_configs.items():
-            lx, ly, lyaw = self._project_into_dock_frame(rx, ry, ryaw, dock)
-            lo = min(staging_x - self.startup_dock_x_tol, self.startup_dock_x_tol)
-            hi = max(staging_x - self.startup_dock_x_tol, self.startup_dock_x_tol)
-            in_corridor = (
-                lo <= lx <= hi
-                and abs(ly) <= self.startup_dock_lat_tol
-                and abs(lyaw) <= self.startup_dock_yaw_tol
-            )
-            self.get_logger().debug(
-                f"Dock '{name}' | local=({lx:.3f}, {ly:.3f}, {math.degrees(lyaw):.1f}deg) | "
-                f'in_corridor={in_corridor}'
-            )
-            if in_corridor and (docked_name is None or abs(lx) < abs(docked_lx)):
-                docked_name = name
-                docked_lx = lx
+        docked_name, docked_lx = self._dock_corridor()
 
         self.get_logger().info(
             f'Initial robot pose: ({rx:.3f}, {ry:.3f}, {math.degrees(ryaw):.1f}deg) | '
@@ -1448,6 +1475,19 @@ class HuskyOperationsManager(Node):
         return (0.05 < along <= self.precise_direct_max_distance and lateral <= self.precise_direct_max_lateral
                 and heading <= self.precise_direct_max_heading)
 
+    def _stop_error(self, target) -> tuple[float, float]:
+        """(distance m, heading error rad) of the robot from a stop (x, y, theta, ...); inf when the pose is unknown."""
+        pose = self._robot_pose_2d()
+        if pose is None or target is None:
+            return float('inf'), float('inf')
+        return (math.hypot(pose[0] - target[0], pose[1] - target[1]),
+                abs(math.atan2(math.sin(pose[2] - target[2]), math.cos(pose[2] - target[2]))))
+
+    def _on_the_stop(self, target) -> bool:
+        """Within the stop's tolerance (accept_distance, accept_heading)."""
+        dist, heading = self._stop_error(target)
+        return dist <= self.precise_accept_distance and heading <= self.precise_accept_heading
+
     def _start_precise_approach(self, target) -> bool:
         self.precise.reset()
         if not self.precise.send(target[0], target[1], target[2]):
@@ -1477,29 +1517,29 @@ class HuskyOperationsManager(Node):
             self._transition_status(RobotStatusEnum.MOVING)
             return
         target = self.precise.target
-        pose = self._robot_pose_2d()
-        dist = (math.hypot(pose[0] - target[0], pose[1] - target[1])
-                if target is not None and pose is not None else float('inf'))
+        target4 = (*target, -1) if target is not None and len(target) == 3 else target
+        dist, heading = self._stop_error(target4)
+        on_stop = dist <= self.precise_accept_distance and heading <= self.precise_accept_heading
+        where = f'{dist * 100:.1f} cm, {math.degrees(heading):.1f} deg from the stop'
         node_id, code = self._precise_node_id, self.precise.error_code
         self.precise.reset()
         self._precise_node_id = None
-        if status == NavigationStatus.SUCCEEDED:
-            self.get_logger().info(f'Precise approach done: {dist * 100:.1f} cm from the stop')
-            if node_id is not None:
-                self.current_node_id = node_id
-            self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
-        elif status == NavigationStatus.CANCELED:
+        if status == NavigationStatus.CANCELED:
             self.get_logger().info('Precise approach canceled')
             self._transition_status(RobotStatusEnum.IDLE)
-        elif dist <= self.precise_accept_distance:
-            self.get_logger().warning(
-                f'Precise approach failed (error code {code}), but the robot is {dist * 100:.1f} cm from the stop: '
-                'harvesting here')
+        elif on_stop:
+            if status == NavigationStatus.SUCCEEDED:
+                self.get_logger().info(f'Precise approach done: {where}')
+            else:
+                self.get_logger().warning(f'Precise approach failed (error code {code}), but the robot is {where}: '
+                                          'harvesting here')
             if node_id is not None:
                 self.current_node_id = node_id
             self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
         else:
-            self._fail_current_task('nav', f'precise approach failed (error code {code}), {dist:.2f} m from the stop')
+            # outside the stop's tolerance (accept_distance, accept_heading), whatever the approach reported
+            self._fail_current_task('nav', f'precise approach {"ended" if status == NavigationStatus.SUCCEEDED else f"failed (error code {code})"}'
+                                           f' {where}')
 
     def _handle_docking(self, robot_status: RobotStatus):
         """
@@ -2226,6 +2266,22 @@ class HuskyOperationsManager(Node):
                 )
                 return
             target = self._precise_target()
+            if target is not None and self._on_the_stop(target):
+                dist, heading = self._stop_error(target)
+                self.get_logger().info(f'Already on the stop ({dist * 100:.1f} cm, {math.degrees(heading):.1f} deg): '
+                                       'no move')
+                self.current_node_id = target[3]
+                self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
+                return
+            if (target is not None and self._stop_error(target)[0] <= self.precise_staging_distance
+                    and not self._precise_direct_ok(target)):
+                # beside or past the stop: the approach drives forward only, and Nav2's point staging_distance
+                # before the stop is behind the robot (Nav2 turned the robot round in the plants to reach it, lab,
+                # 2026-12-03): give the task up instead, the plant is retried from a proper approach
+                dist, heading = self._stop_error(target)
+                self._fail_current_task('nav', f'at the stop but off it ({dist * 100:.1f} cm, '
+                                               f'{math.degrees(heading):.1f} deg): too close to approach it again')
+                return
             if target is not None and self._precise_direct_ok(target):
                 self.get_logger().info('Harvest stop just ahead: precise approach without Nav2')
                 if self._start_precise_approach(target):

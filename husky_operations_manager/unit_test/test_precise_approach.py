@@ -66,7 +66,7 @@ def node(enabled=True, task_type=Task.HARVESTING_TASK, robot=(0.0, 0.0, 0.0), st
     n.precise_enabled, n.precise_staging_distance = enabled, 0.4
     n.precise_dock_staging = False
     n.precise_direct_max_distance, n.precise_direct_max_lateral, n.precise_direct_max_heading = 1.0, 0.25, 0.5
-    n.precise_accept_distance = 0.25
+    n.precise_accept_distance, n.precise_accept_heading = 0.10, math.radians(6.0)
     n.current_task = Task(task_type=task_type, target_node_id=7)
     n.current_sub_task = SubTask(type=SubTask.MOVING, data=[WayPoint(node_id=3, x=0.0, y=0.0, theta=0.0),
                                                            WayPoint(node_id=7, x=stop[0], y=stop[1], theta=stop[2])])
@@ -124,14 +124,45 @@ def finish(status, robot):
 
 
 def test_result_handling():
-    n = finish(NavigationStatus.SUCCEEDED, (1.99, 0.0, 0.0))
+    # the stop's tolerance: 10 cm and 6 deg, whatever the approach reported (2026-12-03)
+    n = finish(NavigationStatus.SUCCEEDED, (1.991, 0.0, 0.0))
     assert n.statuses == [RobotStatusEnum.DESTINATION_REACHED] and n.current_node_id == 7
-    n = finish(NavigationStatus.ABORTED, (1.85, 0.05, 0.0))  # failed, but 16 cm away: harvest here
+    n = finish(NavigationStatus.SUCCEEDED, (1.88, 0.0, 0.0))  # "done" 12 cm short: the task fails
+    assert n.statuses == [] and n._fail_current_task.call_args[0][0] == 'nav'
+    n = finish(NavigationStatus.SUCCEEDED, (1.995, 0.0, math.radians(11)))  # on the spot, 11 deg turned: fails
+    assert n.statuses == [] and n._fail_current_task.called
+    n = finish(NavigationStatus.ABORTED, (1.95, 0.0, 0.0))  # failed, but 5 cm off: harvest here
     assert n.statuses == [RobotStatusEnum.DESTINATION_REACHED] and not n._fail_current_task.called
-    n = finish(NavigationStatus.ABORTED, (1.4, 0.0, 0.0))  # 60 cm away: the task fails
+    n = finish(NavigationStatus.ABORTED, (1.85, 0.05, 0.0))  # 16 cm away (accepted at the old 25 cm): fails
     assert n.statuses == [] and n._fail_current_task.call_args[0][0] == 'nav'
     n = finish(NavigationStatus.ACTIVE, (1.8, 0.0, 0.0))
     assert n.statuses == [RobotStatusEnum.MOVING] and not n.precise.reset.called
+
+
+def start_moving(robot):
+    n = node(robot=robot)
+    n.current_status = RobotStatusEnum.START_MOVING
+    n._dwell_deadlines = {}
+    n._arm_stow_gate = lambda: True
+    n.navigation = MagicMock()
+    n.navigation.is_navigation_active.return_value = False
+    n._fail_current_task = MagicMock()
+    n._subtask_moving()
+    return n
+
+
+def test_already_on_the_stop_no_move():
+    n = start_moving((2.02, 0.004, math.radians(3)))  # 2 cm past, restarted there: no move
+    assert n.statuses == [RobotStatusEnum.DESTINATION_REACHED] and n.current_node_id == 7
+    assert not n.navigation.send_goal.called and not n.precise.send.called
+
+
+def test_beside_the_stop_gives_up_instead_of_turning_round():
+    # 15 cm past the stop: the approach can't go back and Nav2's point 0.4 m before it is behind the robot (the
+    # a300 turned round in the plants to reach it, 2026-12-03): the task fails, nothing moves
+    n = start_moving((2.15, 0.0, 0.0))
+    assert n._fail_current_task.call_args[0][0] == 'nav'
+    assert not n.navigation.send_goal.called and not n.precise.send.called and n.statuses == []
 
 
 # --- launch: on when the docking server has the dock type -------------------------------------------------------
