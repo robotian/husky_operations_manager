@@ -88,6 +88,7 @@ class HuskyOperationsManager(Node):
         self.navigation = NavigationActionClient(self)
         self.precise = PreciseApproachClient(self, self.precise_dock_type, self._p_str('precise_approach.action'))
         self._precise_node_id: int | None = None  # the stop's node while the precise approach runs
+        self._precise_handover = False  # Nav2 cancelled on a harvest move: the precise approach takes over
         self.get_logger().info(
             f'Precise final approach: {"on" if self.precise_enabled else "off"}'
             + (f' ({self.precise_dock_type}, staging {self.precise_staging_distance} m)' if self.precise_enabled else ''))
@@ -343,6 +344,9 @@ class HuskyOperationsManager(Node):
         # --- Startup ---
         self.is_initialized = False  # True after check_initial_position runs
         self.is_at_docking_station = False  # True if robot started in a dock's staging corridor
+        # The dock the robot stays on after a parking charge (CHARGING data_str stay_docked: no work followed it);
+        # the next task undocks it first, through the startup undock path (_park_undock_before_task)
+        self.parked_dock = None
         self.startup_undock_complete = False  # True once startup undocking path is done
         # Also used to distinguish startup vs task
         # context in _handle_undocking and
@@ -563,6 +567,9 @@ class HuskyOperationsManager(Node):
             f'last_task_id={self.last_handled_task_id} '
             f'last_subtask_type={self.last_handled_subtask_type}'
         )
+
+        if is_new_task and msg.task_id != self.last_handled_task_id and self.parked_dock is not None:
+            self._park_undock_before_task(msg.task_id)
 
         if is_new_task and msg.task_id != self.last_handled_task_id:
             # A charging task (the server's low-battery decision) arriving mid-move: cancel the navigation; its
@@ -1240,9 +1247,29 @@ class HuskyOperationsManager(Node):
 
         if nav_status == NavigationStatus.ACTIVE:
             self._transition_status(RobotStatusEnum.MOVING)
+            # On a harvest move, hand over to the precise approach as soon as the stop is just ahead
+            # (_precise_direct_ok), not only when Nav2 reaches its staging point: next to a row the stop sits in the
+            # crop's inflated cost, and the a300's MPPI crept the last 12 cm to that point for minutes ("Failed to
+            # make progress", lab, 2026-12-03); the approach drives it in seconds.
+            target = self._precise_target()
+            if target is not None and not self._precise_handover and self._precise_direct_ok(target):
+                self.get_logger().info('Harvest stop just ahead: cancelling Nav2, precise approach takes over')
+                self._precise_handover = True
+                try:
+                    self.navigation.cancel_goal()
+                except Exception as e:  # noqa: BLE001
+                    self.get_logger().warning(f'Navigation cancel raised: {e}')
+                    self._precise_handover = False
+
+        elif nav_status == NavigationStatus.CANCELED and self._precise_handover:
+            self._precise_handover = False
+            self.navigation.reset()
+            self.navigation_retry_count = 0
+            self._arrived()
 
         elif nav_status == NavigationStatus.SUCCEEDED:
             self.get_logger().info('Navigation complete')
+            self._precise_handover = False  # reached before the hand-over's cancel: _arrived starts the approach
             self.navigation_retry_count = 0
             self.navigation.reset()
             # Advance tracked node to the waypoint just reached
@@ -1253,6 +1280,12 @@ class HuskyOperationsManager(Node):
             self.get_logger().debug(
                 f'Navigation aborted/error | nav_status={nav_status.name} | retry_count={self.navigation_retry_count}'
             )
+            if self._precise_handover:  # the goal ended on its own while the hand-over's cancel was on its way
+                self._precise_handover = False
+                self.navigation.reset()
+                self.navigation_retry_count = 0
+                self._arrived()
+                return
             self._handle_navigation_retry()
 
         elif nav_status == NavigationStatus.CANCELED:
@@ -2065,6 +2098,7 @@ class HuskyOperationsManager(Node):
 
     def _cancel_everything(self):
         """Cancel every goal in flight (navigation, docking, undocking, reverse drive, arm); never raises."""
+        self._precise_handover = False  # a pending hand-over must not start the approach after a Stop / e-stop
         for name, cancel in (('navigation', self.navigation.cancel_goal),
                              ('precise approach', self.precise.cancel),
                              ('docking', self.docking_action_client.cancel_goal),
@@ -2442,6 +2476,14 @@ class HuskyOperationsManager(Node):
                 self.get_logger().info(f'Battery charged: {battery_pct:.1f}% (target {self._charge_target():.0f}%)')
                 self._transition_status(RobotStatusEnum.DONE_CHARGING)
 
+        elif self.current_status == RobotStatusEnum.DONE_CHARGING and self._stay_docked():
+            # A parking charge (no work after it): stay on the dock; the next task undocks first
+            self.parked_dock = self._resolve_task_dock_name(
+                self.current_task.task_type if self.current_task else None
+            )
+            self.get_logger().info(f"Charged: staying on dock '{self.parked_dock}' until the next task")
+            self._transition_status(RobotStatusEnum.JOB_DONE)
+
         elif self.current_status == RobotStatusEnum.DONE_CHARGING:
             # Store the charging subtask so _subtask_undocking can retrieve its UndockGoal.
             # The STOW gate inside _subtask_undocking will fire if arm is not already stowed.
@@ -2692,6 +2734,30 @@ class HuskyOperationsManager(Node):
             f'distance={distance:.3f}m threshold=0.25m'
         )
         return distance <= 0.25
+
+    def _stay_docked(self) -> bool:
+        """Whether this charge parks the robot: its CHARGING subtask's data_str {"stay_docked": true}, which the
+        server sends when no work follows the charge (status_server generate_charging_task park)."""
+        try:
+            st = self.current_sub_task
+            if st is not None and st.type == SubTask.CHARGING and st.data_str:
+                return bool(json.loads(st.data_str).get('stay_docked', False))
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return False
+
+    def _park_undock_before_task(self, task_id: int):
+        """A new task while parked on a dock: undock first, the way startup does (startup_undock_complete False
+        holds the task until the robot is off the dock; the task waits in self.task meanwhile)."""
+        self.get_logger().info(f"Task {task_id}: undocking from '{self.parked_dock}' first")
+        self.active_dock_name = self.parked_dock
+        self.is_at_docking_station = True
+        self.parked_dock = None
+        self._startup_undock_attempts = 0
+        self._startup_undock_failed = False
+        self.startup_undock_complete = False
+        if self.current_status == RobotStatusEnum.JOB_DONE:
+            self._transition_status(RobotStatusEnum.IDLE)
 
     def _charge_target(self) -> float:
         """The level a charging task charges to: its CHARGING subtask's data_str {"charge_to": N} when the server
