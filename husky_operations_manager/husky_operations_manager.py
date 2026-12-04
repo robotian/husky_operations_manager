@@ -274,6 +274,12 @@ class HuskyOperationsManager(Node):
         self.declare_parameter('precise_approach.direct_max_lateral', 0.25)
         self.declare_parameter('precise_approach.direct_max_heading', 0.5)
         self.declare_parameter('precise_approach.accept_distance', 0.25)
+        # Line up on a dock's staging pose with the precise approach before docking (charging / unloading tasks): on
+        # when the docking server only skips its own staging move within a tight dock_prestaging_tolerance (the
+        # launch file sets it). For a dock beside the robot (a300_00036's Wiferion pad on its right side) the last
+        # metre has to be a straight line: Nav2's 10 cm at the staging point made the docking controller curve in
+        # and push the charger away (lab, 2026-12-03).
+        self.declare_parameter('precise_approach.dock_staging', False)
 
     def _get_paramters(self):
         """Read all declared parameters into instance variables."""
@@ -316,6 +322,7 @@ class HuskyOperationsManager(Node):
         self.precise_direct_max_lateral = self._p_float('precise_approach.direct_max_lateral')
         self.precise_direct_max_heading = self._p_float('precise_approach.direct_max_heading')
         self.precise_accept_distance = self._p_float('precise_approach.accept_distance')
+        self.precise_dock_staging = self._p_bool('precise_approach.dock_staging')
 
         self.get_logger().debug(
             f'Parameters loaded | '
@@ -1385,7 +1392,11 @@ class HuskyOperationsManager(Node):
     def _precise_target(self) -> tuple[float, float, float, int] | None:
         """The harvest stop (x, y, theta, node_id) the precise approach drives to: the final waypoint of a harvesting
         task's move. None when the feature is off or the current move isn't one."""
-        if not self.precise_enabled or not self.current_task or self.current_task.task_type != Task.HARVESTING_TASK:
+        if not self.precise_enabled or not self.current_task:
+            return None
+        if self.current_task.task_type in (Task.CHARGING_TASK, Task.UNLOADING_TASK):
+            return self._dock_staging_target()
+        if self.current_task.task_type != Task.HARVESTING_TASK:
             return None
         sub = self.current_sub_task
         if not isinstance(sub, SubTask) or sub.type != SubTask.MOVING or not isinstance(sub.data, list) or not sub.data:
@@ -1393,6 +1404,24 @@ class HuskyOperationsManager(Node):
         wp = sub.data[-1]
         wp = WayPoint(**wp) if isinstance(wp, dict) else wp
         return float(wp.x), float(wp.y), float(wp.theta), int(wp.node_id)
+
+    def _dock_staging_target(self) -> tuple[float, float, float, int] | None:
+        """A dock task's staging pose (x, y, theta, node_id) for the precise line-up (precise_approach.dock_staging):
+        the dock named in the task's DOCKING subtask, staging_x_offset back along its heading, as the docking server
+        places it. None when off or the dock isn't known."""
+        if not self.precise_dock_staging or not self.current_task:
+            return None
+        dock_id = next((st.dock_goal.dock_id for st in self.current_task.sub_tasks
+                        if st.type == SubTask.DOCKING and st.dock_goal and st.dock_goal.dock_id), None)
+        # the server sends a task's subtasks one at a time: during the move the DOCKING one isn't there yet, so the
+        # dock is the one this task type goes to (motion.dock_for_charging / _unloading)
+        dock = self._dock(dock_id) or self._dock(self._resolve_task_dock_name(self.current_task.task_type))
+        if dock is None:
+            return None
+        th = dock.pose.theta + self.motion_config.staging_yaw_offset
+        off = self.motion_config.staging_x_offset
+        return (dock.pose.x + math.cos(dock.pose.theta) * off, dock.pose.y + math.sin(dock.pose.theta) * off, th,
+                int(self.current_task.target_node_id))
 
     def _precise_pullback(self) -> float:
         """How far short of the final waypoint Nav2 stops: the precise approach's staging distance, or 0."""
@@ -2181,6 +2210,11 @@ class HuskyOperationsManager(Node):
                 # A dock task's move outside a lane is the start node twice (status_server _build_dock_task): the
                 # docking server drives to its own staging pose. Navigating to that node's exact pose can mean a
                 # goal a few cm behind the robot, which a forward-only MPPI can't reach: it turned on the spot.
+                staging = self._dock_staging_target()
+                if staging is not None:
+                    self.get_logger().info('No move: lining up on the dock\'s staging pose (precise approach)')
+                    if self._start_precise_approach(staging):
+                        return
                 self.get_logger().info('No move: the docking server drives to its staging pose')
                 self._transition_status(RobotStatusEnum.DESTINATION_REACHED)
                 return

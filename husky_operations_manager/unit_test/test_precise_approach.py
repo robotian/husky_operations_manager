@@ -64,6 +64,7 @@ def node(enabled=True, task_type=Task.HARVESTING_TASK, robot=(0.0, 0.0, 0.0), st
     n = object.__new__(HuskyOperationsManager)  # no ROS node: only the precise-approach logic is under test
     n.get_logger = MagicMock()
     n.precise_enabled, n.precise_staging_distance = enabled, 0.4
+    n.precise_dock_staging = False
     n.precise_direct_max_distance, n.precise_direct_max_lateral, n.precise_direct_max_heading = 1.0, 0.25, 0.5
     n.precise_accept_distance = 0.25
     n.current_task = Task(task_type=task_type, target_node_id=7)

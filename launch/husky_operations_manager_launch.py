@@ -142,6 +142,10 @@ def _translate_docking_params(nav2_file: str) -> dict:
     params['precise_approach.enabled'] = isinstance(precise, dict)
     if isinstance(precise, dict) and 'staging_x_offset' in precise:
         params['precise_approach.staging_distance'] = abs(float(precise['staging_x_offset']))
+    # ...and lines up on a dock's staging pose with it when the docking server skips its own (Nav2, ~10 cm) staging
+    # move only within a tight dock_prestaging_tolerance (a300_00036's side charger: a straight last metre)
+    tol = ds.get('dock_prestaging_tolerance')
+    params['precise_approach.dock_staging'] = isinstance(precise, dict) and tol is not None and float(tol) <= 0.1
 
     # Top-level docking_server params
     take('motion.base_frame', ds, 'base_frame', cast=str)
