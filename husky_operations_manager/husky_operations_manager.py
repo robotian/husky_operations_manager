@@ -1010,6 +1010,7 @@ class HuskyOperationsManager(Node):
         if not self.task or not self.task.description or not self.task.job_schedule:
             if self.current_status != RobotStatusEnum.IDLE:
                 self._transition_status(RobotStatusEnum.IDLE)
+            robot_status.task = self._idle_task_label()
             return
 
         self.current_task = self.task
@@ -1029,6 +1030,10 @@ class HuskyOperationsManager(Node):
         robot_status.task = (
             self.current_sub_task.description if self.current_sub_task else self.current_task.description
         )
+        if self.current_status in (RobotStatusEnum.IDLE, RobotStatusEnum.JOB_DONE) and self._task_is_over():
+            # the task is finished and kept only until the next one: its last subtask's text ("Charge at charging
+            # station") stayed on the Operation page while the robot stood idle off the dock (2026-12-04)
+            robot_status.task = self._idle_task_label()
 
         self.get_logger().debug(
             f'Task execution | status={self.current_status.name} | '
@@ -1041,6 +1046,22 @@ class HuskyOperationsManager(Node):
             self._handle_task_start()
         else:
             self._execute_current_subtask()
+
+    def _idle_task_label(self) -> str:
+        """RobotStatus.task with no task running: "Parked on <dock>" while the robot stands on one (where its
+        charge left it, else by its pose: docked by hand, or this node restarted there), else empty. The fleet
+        server reads it: a robot with no work that is not parked is sent to its charger (job_publisher)."""
+        dock = self.parked_dock
+        if dock is None:
+            try:
+                dock = self._on_a_dock()
+            except Exception:  # noqa: BLE001 - no pose or dock configuration yet: not parked as far as we know
+                dock = None
+        return f'Parked on {dock}' if dock else ''
+
+    def _task_is_over(self) -> bool:
+        """The held task was already started (and ended or was given up): nothing is waiting to start."""
+        return bool(self.current_task) and self.current_task.task_id == self.last_handled_task_id
 
     def _check_and_handle_low_battery(self) -> bool:
         """
